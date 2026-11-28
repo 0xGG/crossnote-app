@@ -10,7 +10,7 @@ import {
   remoteBytes,
 } from "./git";
 
-test("reports the checkout command and a refused reset at their real entry points", async ({
+test("restores a note and the notebook to the local commit at their real entry points", async ({
   app,
   page,
   request,
@@ -63,10 +63,21 @@ test("reports the checkout command and a refused reset at their real entry point
     .click();
   const checkout = page
     .getByRole("alert")
-    .filter({ hasText: "Checkout command completed" });
+    .filter({ hasText: "Note restored to its committed version" });
   await expect(checkout).toBeVisible();
-  expect(await app.storedText(notePath)).toBe(saved);
-  expect(await containsStaged()).toBe(true);
+  // The committed version wins over both the staged and the working text.
+  expect(await app.storedText(notePath)).toBe(original);
+  expect(await containsStaged()).toBe(false);
+  const originalObject = createHash("sha1")
+    .update("blob " + Buffer.byteLength(original) + "\0")
+    .update(original)
+    .digest();
+  expect(
+    Buffer.from(await localBytes(page, indexPath)).includes(originalObject),
+  ).toBe(true);
+  await expect
+    .poll(() => app.editorText(app.visibleEditor))
+    .toContain("# Baseline note");
   expect(await readHead()).toBe(originalHead);
   await checkout.getByRole("button", { name: "Close" }).click();
 
@@ -94,6 +105,9 @@ test("reports the checkout command and a refused reset at their real entry point
     const backend = host.pfs.fs.promises._backend;
     const write = backend.writeFile.bind(backend);
     host.resetWriteAttempts = [];
+    (host as unknown as { allowWrites: () => void }).allowWrites = () => {
+      backend.writeFile = write;
+    };
     backend.writeFile = async (path, data, options) => {
       if (path === filename) {
         host.resetWriteAttempts.push(path);
@@ -109,9 +123,13 @@ test("reports the checkout command and a refused reset at their real entry point
     .getByRole("treeitem", { name: /Settings/ })
     .click();
   const dialog = page.getByRole("dialog");
-  for (const name of ["Hard reset", "Hard reset 2", "Hard reset 1"]) {
-    await dialog.getByRole("button", { name, exact: true }).click();
-  }
+  await dialog.getByRole("button", { name: "Hard reset", exact: true }).click();
+  const preview = dialog.getByRole("status");
+  await expect(preview).toContainText(originalHead!.slice(0, 7));
+  await expect(preview.getByRole("listitem")).toHaveText(["README.md"]);
+  await dialog
+    .getByRole("button", { name: "Confirm reset", exact: true })
+    .click();
   const failed = page
     .getByRole("alert")
     .filter({ hasText: "Notebook reset failed" });
@@ -158,6 +176,31 @@ test("reports the checkout command and a refused reset at their real entry point
   await expect(close).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(failed).toBeHidden();
+
+  // The refused write left the index in place, so the reset can be retried.
+  expect(await localBytes(page, indexPath)).not.toHaveLength(0);
+  await page.evaluate(() =>
+    (window as unknown as { allowWrites: () => void }).allowWrites(),
+  );
+  await app
+    .notebook(remote.id)
+    .getByRole("treeitem", { name: /Settings/ })
+    .click();
+  await dialog.getByRole("button", { name: "Hard reset", exact: true }).click();
+  await dialog
+    .getByRole("button", { name: "Confirm reset", exact: true })
+    .click();
+  await expect(
+    page
+      .getByRole("alert")
+      .filter({ hasText: "Notebook restored to the local commit" }),
+  ).toBeVisible();
+  expect(await app.storedText(notePath)).toBe(original);
+  expect(await readHead()).toBe(originalHead);
+  await app.selectTab(remote.id);
+  await expect(
+    app.noteCards.getByText("README", { exact: true }),
+  ).toBeVisible();
 });
 
 test("keeps the upload result when the next local edit cannot be saved", async ({

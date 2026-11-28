@@ -390,7 +390,7 @@ async function notebookWithTyping(dir: string, write: () => Promise<void>) {
       done.push("push");
       return "confirmed";
     },
-    hardResetNotebook: async () => {
+    resetNotebook: async () => {
       done.push("reset");
     },
   } as unknown as Partial<Crossnote>);
@@ -426,7 +426,10 @@ async function notebookWithTyping(dir: string, write: () => Promise<void>) {
           message: "",
         }),
     ],
-    ["reset", () => crossnote.hardResetNotebook(notebook)],
+    [
+      "reset",
+      () => crossnote.hardResetNotebook(notebook, { sha: "", files: [] }),
+    ],
     ["read", () => crossnote.refreshNotebook(notebook)],
     [
       "restore",
@@ -607,7 +610,7 @@ it("reads the notebook again after a hard reset once what is typed during it has
   let saver: NoteSaver = null;
   let reset = false;
   const notebook = await notebookAt("/notebooks/git-reset", {
-    hardResetNotebook: async () => {
+    resetNotebook: async () => {
       done.push("reset");
       reset = true;
       saver.changed();
@@ -639,7 +642,7 @@ it("reads the notebook again after a hard reset once what is typed during it has
     saver.changed();
     resetNotifications();
     await act(async () => {
-      await crossnote.hardResetNotebook(notebook);
+      await crossnote.hardResetNotebook(notebook, { sha: "", files: [] });
     });
     // The typing during the reset is written (here it fails) before the
     // notebook is read again, and the reset is not said to be undone.

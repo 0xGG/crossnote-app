@@ -323,10 +323,18 @@ export const jaJP = {
       "ローカルのコミットはリモートにあり、後続の変更をダウンロードしました。",
     "git/local-update-failed":
       "{{outcome}}。ローカルのノートブックの更新を完了できませんでした。",
-    "git/checkout-complete": "チェックアウトコマンドが完了しました",
+    "git/checkout-complete": "ノートをコミット済みの版に戻しました",
     "git/checkout-failed": "チェックアウトに失敗しました",
-    "git/reset-complete": "リセットコマンドが完了しました",
+    "git/reset-complete": "ノートブックをローカルのコミットに戻しました",
     "git/reset-failed": "ノートブックのリセットに失敗しました",
+    "git/reset-confirm":
+      "{{branch}} をローカルのコミット {{sha}} にリセットしますか？次の追跡ファイルの変更は破棄され、ステージ済みの新規ファイルは削除されます：",
+    "git/reset-no-changes": "追跡ファイルに変更はありません。",
+    "git/confirm-reset": "リセットを確定",
+    "error/reset-target-changed":
+      "プレビューの後にノートブックが変更されました。リセットをもう一度確認してください。",
+    "error/no-committed-note":
+      "このノートにはまだコミット済みの版がありません。",
     "git/details": "詳細",
     "git/copy-details": "詳細をコピー",
     "git/details-copied": "詳細をコピーしました",

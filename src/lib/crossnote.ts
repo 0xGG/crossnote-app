@@ -6,7 +6,7 @@ import PouchDB from "pouchdb";
 import PouchdbFind from "pouchdb-find";
 import { notebookNameFromGitURL, randomID } from "../utilities/utils";
 import { fs, missingFileOrThrow, pfs } from "./fs";
-import { stageLocalFile } from "./gitFiles";
+import { gitlinks, stageGitlinks, stageLocalFile } from "./gitFiles";
 import {
   gitConnection,
   needsGitSettings,
@@ -99,6 +99,17 @@ export class GitUploadError extends Error {
   }
 }
 
+export interface ResetPreview {
+  sha: string;
+  files: string[];
+}
+
+export class ResetPreviewChangedError extends Error {
+  constructor(public readonly preview: ResetPreview) {
+    super("error/reset-target-changed");
+  }
+}
+
 interface PullNotebookResult {
   status?: "up-to-date" | "pending-upload";
   downloadedFrom?: string;
@@ -176,7 +187,7 @@ async function prepareUploadIndex(
   dir: string,
   changes: Cache,
 ): Promise<boolean> {
-  const args = { fs, dir };
+  const args = { fs, dir, cache: {} };
   const isIgnored = ignoreCheck(dir);
   const unchecked = new Set<string>();
   for (const [file, , work, index] of await git.statusMatrix(args)) {
@@ -273,6 +284,7 @@ export function convertNotebookToNotebookDBEntry(
 
 export default class Crossnote {
   private notebookDB: PouchDB.Database<NotebookDBEntry>;
+  private statusBatches = new Map<string, object>();
 
   constructor() {
     PouchDB.plugin(PouchdbFind);
@@ -547,7 +559,8 @@ export default class Crossnote {
     includeStaged = false,
   ): Promise<Cache> {
     const cache: Cache = Object.create(null);
-    const args = { fs, dir: notebook.dir };
+    // One comparison shares Git's pack and index reads across all files.
+    const args = { fs, dir: notebook.dir, cache: {} };
     const rows = await git.statusMatrix(args);
     if (includeStaged) {
       // A staged blob can be hidden by a restored directory. A submodule is
@@ -585,8 +598,7 @@ export default class Crossnote {
       // Compare working bytes before replacing files the matrix calls clean.
       if (head === work && indexMatches && notebook.localSha) {
         const base = await git.readBlob({
-          fs,
-          dir: notebook.dir,
+          ...args,
           oid: notebook.localSha,
           filepath: file,
         });
@@ -756,6 +768,51 @@ export default class Crossnote {
     }
   }
 
+  // The paths `git reset --hard HEAD` would change: tracked files that differ
+  // from the branch tip and staged additions. Untracked files stay.
+  private async resetChanges(notebook: Notebook): Promise<ResetPreview> {
+    const sha = await refSha(notebook.dir, branchRef(notebook.gitBranch));
+    // A preview only reads: it does not write refreshed stats to the index.
+    const rows = await git.statusMatrix({
+      fs,
+      dir: notebook.dir,
+      refresh: false,
+    });
+    const files = rows
+      .filter(
+        ([, head, work, stage]) =>
+          (head || stage) && !(head === 1 && work === 1 && stage === 1),
+      )
+      .map(([file]) => file);
+    return { sha, files };
+  }
+
+  public previewReset(notebook: Notebook): Promise<ResetPreview> {
+    return notebookOperation(notebook.dir, () => this.resetChanges(notebook));
+  }
+
+  // Restores the working files and index to the local branch tip. The branch
+  // keeps its commit, so an unpushed commit can still be uploaded.
+  public resetNotebook(notebook: Notebook, preview: ResetPreview) {
+    return notebookOperation(notebook.dir, async () => {
+      const current = await this.resetChanges(notebook);
+      if (
+        current.sha !== preview.sha ||
+        current.files.join("\n") !== preview.files.join("\n")
+      )
+        throw new ResetPreviewChangedError(current);
+      await git.checkout({
+        fs,
+        dir: notebook.dir,
+        ref: branchRef(notebook.gitBranch),
+        force: true,
+      });
+      await pfs.storeTree(notebook.dir);
+    });
+  }
+
+  // Moves the branch to a downloaded commit and checks it out in place of
+  // the current index.
   public async hardResetNotebook(
     notebook: Notebook,
     sha: string,
@@ -1202,16 +1259,25 @@ export default class Crossnote {
       }
       await pfs.rmdir(dir);
     };
+    const remoteLinks = await gitlinks(
+      notebook.dir,
+      git.TREE({ ref: recovery.remoteSha }),
+    );
     for (const file of remoteFiles) {
+      if (remoteLinks.has(file)) continue;
       const target = this.checkedPath(notebook, file);
       if ((await pfs.exists(target)) && (await pfs.stats(target)).isDirectory())
         await removeEmptyDirectory(target);
     }
+    // A reset removes the old index: checkout skips an incoming file that
+    // replaces a directory still listed in it.
     await this.hardResetNotebook(notebook, recovery.remoteSha, true);
-    // A reset removes the old index. Include every remote file before applying
-    // local additions/deletions, so the next commit cannot drop untouched files.
-    for (const file of remoteFiles)
-      await git.add({ fs, dir: notebook.dir, filepath: file });
+    // Include every remote file before applying local additions and
+    // deletions, so the next commit cannot drop untouched files. One add
+    // writes the index once; submodule pointers go in by their commit.
+    const files = [...remoteFiles].filter((file) => !remoteLinks.has(file));
+    if (files.length) await git.add({ fs, dir: notebook.dir, filepath: files });
+    await stageGitlinks(notebook.dir, remoteLinks);
     await this.restoreFilesFromCache(recovery.files, notebook);
     await pfs.storeTree(notebook.dir);
     notebook.localSha = recovery.remoteSha;
@@ -1344,7 +1410,13 @@ export default class Crossnote {
           );
       }
     };
+    const remoteLinks = await gitlinks(
+      notebook.dir,
+      git.TREE({ ref: remoteSha }),
+    );
     for (const file of remoteFiles) {
+      // Checkout updates only the pointer of a submodule, not its directory.
+      if (remoteLinks.has(file)) continue;
       const target = this.checkedPath(notebook, file);
       if (await pfs.exists(target)) {
         if ((await pfs.stats(target)).isDirectory())
@@ -1718,6 +1790,14 @@ export default class Crossnote {
             !(await pfs.exists(path.join(notebook.dir, ".git/index")))
           ) {
             await git.add({ ...args, filepath: "." });
+            // Adding the folder takes a submodule's files for the parent's.
+            await stageGitlinks(
+              notebook.dir,
+              await gitlinks(
+                notebook.dir,
+                git.TREE({ ref: notebook.localSha }),
+              ),
+            );
             await pfs.storeTree(notebook.dir);
           }
         } catch (error) {
@@ -1794,8 +1874,16 @@ export default class Crossnote {
   */
 
   public async getStatus(notebookPath: string, filePath: string) {
-    const args = { fs, dir: notebookPath, filepath: filePath };
+    // Cards requesting status in one render share Git's object and index
+    // reads. A later batch starts fresh, even after an index rebuild.
+    let cache = this.statusBatches.get(notebookPath);
+    if (!cache) {
+      cache = {};
+      this.statusBatches.set(notebookPath, cache);
+      queueMicrotask(() => this.statusBatches.delete(notebookPath));
+    }
+    const args = { fs, dir: notebookPath, filepath: filePath, cache };
     if (await git.isIgnored(args)) return "ignored";
-    return git.status(args);
+    return git.status({ ...args, refresh: false });
   }
 }

@@ -2,8 +2,12 @@ import * as git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
 import { afterEach, expect, it, vi } from "vitest";
 import { isStored, readStored } from "../test/storedTree";
-import Crossnote, { convertNotebookToNotebookDBEntry } from "./crossnote";
+import Crossnote, {
+  convertNotebookToNotebookDBEntry,
+  ResetPreviewChangedError,
+} from "./crossnote";
 import { EventType, globalEmitter } from "./event";
+import { gitlinks, stageLocalFile } from "./gitFiles";
 import { RecoveryDirectoryCollisionError } from "./recoveryDirectory";
 import { fs, pfs } from "./fs";
 import { NotebookConflictError } from "./mergeFiles";
@@ -117,6 +121,182 @@ const emptyRemote: git.FetchResult = {
   fetchHeadDescription: null,
   defaultBranch: null,
 };
+
+it("shares status reads within a notebook batch and observes later index changes", async () => {
+  const { app, notebook, read } = await repository();
+  const args = { fs, dir: notebook.dir };
+  const status = vi.spyOn(git, "status");
+  const readStatus = () => app.getStatus(notebook.dir, "README.md");
+  expect(
+    await Promise.all([
+      readStatus(),
+      app.getStatus(notebook.dir, "assets/a.bin"),
+    ]),
+  ).toEqual(["unmodified", "unmodified"]);
+  const batch = status.mock.calls[0][0].cache;
+  expect(batch).toBeDefined();
+  expect(status.mock.calls[1][0].cache).toBe(batch);
+  await pfs.writeFile(notebook.dir + "/README.md", "longer edited note");
+  expect(await readStatus()).toBe("*modified");
+  expect(status.mock.calls[2][0].cache).not.toBe(batch);
+  await git.add({ ...args, filepath: "README.md" });
+  expect(await readStatus()).toBe("modified");
+  await pfs.unlink(notebook.dir + "/.git/index");
+  expect(await readStatus()).toBe("*undeletemodified");
+  await app.listNotebooks();
+  expect(await readStatus()).toBe("modified");
+  await git.checkout({
+    ...args,
+    ref: "HEAD",
+    filepaths: ["README.md"],
+    force: true,
+  });
+  expect(await readStatus()).toBe("unmodified");
+  // Recreating identical bytes changes the file stats. Displaying its status
+  // must still leave the on-disk index alone.
+  const index = await read(".git/index");
+  const file = notebook.dir + "/README.md";
+  await pfs.unlink(file);
+  await pfs.writeFile(file, "# Kept\n");
+  expect(await readStatus()).toBe("unmodified");
+  expect(await read(".git/index")).toEqual(index);
+});
+
+it("keeps Git pack reads and index writes flat when downloading", async () => {
+  const notes = Object.fromEntries(
+    Array.from({ length: 40 }, (_, index) => [
+      `notes/${index}.md`,
+      bytes(`Note ${index}\n`),
+    ]),
+  );
+  const { app, notebook, base, theirs } = await repository(
+    { "notes/0.md": bytes("Remote edit\n") },
+    notes,
+  );
+  const args = { fs, dir: notebook.dir };
+  // A clone keeps its objects in a pack rather than one file each.
+  const oids = new Set([base]);
+  await git.walk({
+    ...args,
+    trees: [git.TREE({ ref: base })],
+    map: async (_, [entry]) => {
+      oids.add(await entry!.oid());
+      return true;
+    },
+  });
+  const { filename } = await git.packObjects({
+    ...args,
+    oids: [...oids],
+    write: true,
+  });
+  await git.indexPack({ ...args, filepath: `.git/objects/pack/${filename}` });
+  for (const oid of oids)
+    await pfs.unlink(
+      `${notebook.dir}/.git/objects/${oid.slice(0, 2)}/${oid.slice(2)}`,
+    );
+  await pfs.writeFile(`${notebook.dir}/notes/1.md`, "Local edit\n");
+  await notebook.storeNote("notes/1.md");
+
+  const reads = vi.spyOn(fs.promises, "readFile");
+  const writes = vi.spyOn(fs.promises, "writeFile");
+  const pulled = await app.pullNotebook({ notebook });
+  expect(pulled.numConflicts).toBe(0);
+  expect(notebook.localSha).toBe(theirs);
+  const packReads = reads.mock.calls.filter(([file]) =>
+    String(file).endsWith(".pack"),
+  ).length;
+  const indexWrites = writes.mock.calls.filter(([file]) =>
+    String(file).endsWith("/.git/index"),
+  ).length;
+  // Neither count grows with the number of files: 40 here, against 51 pack
+  // reads and 45 index writes when each file was read and staged on its own.
+  expect(packReads).toBeLessThan(20);
+  // Checkout, one add of the remote files, then the local edit staged again.
+  expect(indexWrites).toBe(3);
+});
+
+// Saved edits as the app leaves them: an unpushed commit, staged edits,
+// a staged deletion and addition, and an untracked file.
+async function resetFixture() {
+  const fixture = await repository();
+  const { notebook } = fixture;
+  const args = { fs, dir: notebook.dir };
+  const write = (file: string, text: string) =>
+    pfs.writeFile(`${notebook.dir}/${file}`, text);
+  await write("README.md", "# Pending\n");
+  await git.add({ ...args, filepath: "README.md" });
+  const pending = await git.commit({ ...args, message: "Pending", author });
+  await write("README.md", "# Edited\n");
+  await git.add({ ...args, filepath: "README.md" });
+  await pfs.unlink(`${notebook.dir}/removed.txt`);
+  await git.remove({ ...args, filepath: "removed.txt" });
+  await write("new.md", "# New\n");
+  await git.add({ ...args, filepath: "new.md" });
+  await write("private.md", "# Untracked\n");
+  return { ...fixture, args, pending };
+}
+
+it("resets tracked files and the index to the local branch tip", async () => {
+  const { app, notebook, args, pending, read } = await resetFixture();
+  const preview = await app.previewReset(notebook);
+  expect(preview).toEqual({
+    sha: pending,
+    files: ["README.md", "new.md", "removed.txt"],
+  });
+
+  await app.resetNotebook(notebook, preview);
+  expect(await read("README.md")).toEqual([...bytes("# Pending\n")]);
+  expect(await read("removed.txt")).toEqual([...bytes("delete me\n")]);
+  expect(await pfs.exists(`${notebook.dir}/new.md`)).toBe(false);
+  expect(await read("private.md")).toEqual([...bytes("# Untracked\n")]);
+  expect(await git.resolveRef({ ...args, ref: "HEAD" })).toBe(pending);
+  expect(
+    (await git.statusMatrix(args)).filter(
+      ([, head, work, stage]) => head !== 1 || work !== 1 || stage !== 1,
+    ),
+  ).toEqual([["private.md", 0, 2, 0]]);
+  expect(await isStored(`${notebook.dir}/.git/index`)).toBe(true);
+});
+
+it("keeps the index when a reset cannot write a file, so it can be retried", async () => {
+  const { app, notebook, args, read } = await resetFixture();
+  const preview = await app.previewReset(notebook);
+  const write = fs.promises.writeFile.bind(fs.promises);
+  vi.spyOn(fs.promises, "writeFile").mockImplementation((file, ...rest) =>
+    String(file).endsWith("/README.md")
+      ? Promise.reject(new Error("Disk full"))
+      : write(file, ...rest),
+  );
+  await expect(app.resetNotebook(notebook, preview)).rejects.toThrow();
+  vi.restoreAllMocks();
+  expect(await git.listFiles(args)).toContain("README.md");
+
+  await app.resetNotebook(notebook, await app.previewReset(notebook));
+  expect(await read("README.md")).toEqual([...bytes("# Pending\n")]);
+  expect(await read("removed.txt")).toEqual([...bytes("delete me\n")]);
+  expect(await git.listFiles(args)).toEqual([
+    "README.md",
+    "assets/a.bin",
+    "removed.txt",
+  ]);
+});
+
+it("asks again when the notebook changed after the reset preview", async () => {
+  const { app, notebook, args, read } = await resetFixture();
+  const preview = await app.previewReset(notebook);
+  await pfs.writeFile(`${notebook.dir}/assets/a.bin`, changed);
+  await git.add({ ...args, filepath: "assets/a.bin" });
+
+  const error = await app.resetNotebook(notebook, preview).catch((e) => e);
+  expect(error).toBeInstanceOf(ResetPreviewChangedError);
+  expect(error.preview.files).toEqual([
+    "README.md",
+    "assets/a.bin",
+    "new.md",
+    "removed.txt",
+  ]);
+  expect(await read("README.md")).toEqual([...bytes("# Edited\n")]);
+});
 
 it("records an empty remote check and lets a manual pull retry immediately", async () => {
   const { app, notebook, base, theirs, read } = await repository({
@@ -1770,7 +1950,7 @@ it("uploads a note deletion when only an ignored draft remains in its former pat
 });
 
 it.each([false, true])(
-  "protects a committed submodule when uploading a note (index missing on reopen: %s)",
+  "keeps a submodule as a pointer through download, upload and reset (index missing on reopen: %s)",
   async (missingIndex) => {
     const app = new Crossnote();
     const notebook = await app.addNotebook({ name: "Sync", gitURL: "" });
@@ -1778,7 +1958,6 @@ it.each([false, true])(
     // Keep fixture setup out of the Git index cache used by the application.
     const setup = { ...args, fs: { promises: fs.promises } };
     const note = notebook.dir + "/README.md";
-    const edit = bytes("ordinary edit");
     await pfs.writeFile(note, "original note");
     await git.add({ ...setup, filepath: "README.md" });
     const base = await git.commit({ ...setup, author, message: "Base" });
@@ -1796,18 +1975,35 @@ it.each([false, true])(
       tree: await git.writeTree({ ...setup, tree: [...tree, submodule] }),
     });
     await git.checkout({ ...setup, ref: "refs/heads/master" });
+    // The remote moves the pointer and edits the note.
+    const moved = { ...submodule, oid: tip };
+    const remoteNote = await git.writeBlob({
+      ...setup,
+      blob: bytes("remote note"),
+    });
+    const theirs = await git.commit({
+      ...setup,
+      author,
+      message: "Move submodule",
+      parent: [tip],
+      noUpdateBranch: true,
+      tree: await git.writeTree({
+        ...setup,
+        tree: [{ ...tree[0], oid: remoteNote }, moved],
+      }),
+    });
     notebook.gitURL = "https://example.test/notebook.git";
     notebook.localSha = tip;
     notebook.remoteSha = tip;
     await saveNotebookFixture(app, notebook);
     vi.spyOn(git, "fetch").mockResolvedValue({
       ...emptyRemote,
-      fetchHead: tip,
+      fetchHead: theirs,
     });
-    expect((await pfs.stats(notebook.dir + "/vendor")).isDirectory()).toBe(
-      true,
-    );
-    expect(await git.listFiles(setup)).toContain("vendor");
+    // A note kept in the submodule's folder, saved as the app saves notes.
+    const local = notebook.dir + "/vendor/local.md";
+    await pfs.writeFile(local, "local only");
+    await stageLocalFile(notebook.dir, "vendor/local.md");
     let active = notebook;
     if (missingIndex) {
       await pfs.unlink(notebook.dir + "/.git/index");
@@ -1816,7 +2012,25 @@ it.each([false, true])(
         (entry) => entry._id === notebook._id,
       )!;
     }
-    expect((await git.listFiles(args)).includes("vendor")).toBe(!missingIndex);
+    const indexed = async () => ({
+      files: await git.listFiles(args),
+      links: Object.fromEntries(await gitlinks(notebook.dir, git.STAGE())),
+    });
+    expect(await indexed()).toEqual({
+      files: ["README.md", "vendor"],
+      links: { vendor: base },
+    });
+
+    const pulled = await app.pullNotebook({ notebook: active });
+    expect(pulled.numConflicts).toBe(0);
+    expect(await pfs.readFile(note, { encoding: "utf8" })).toBe("remote note");
+    expect(await pfs.readFile(local, { encoding: "utf8" })).toBe("local only");
+    expect(await indexed()).toEqual({
+      files: ["README.md", "vendor"],
+      links: { vendor: tip },
+    });
+
+    const edit = bytes("ordinary edit");
     await pfs.writeFile(note, edit);
     let sent: string | undefined;
     const push = vi.spyOn(git, "push").mockImplementation(async ({ ref }) => {
@@ -1824,30 +2038,32 @@ it.each([false, true])(
       sent = await git.resolveRef({ ...args, ref: target });
       return { ok: true, error: null, refs: {} };
     });
-    if (!missingIndex) {
-      await app.pushNotebook({ notebook: active });
-      expect(push).toHaveBeenCalledOnce();
-      expect(sent).toBe(active.remoteSha);
-      const sentTree = await git.readTree({ ...args, oid: sent! });
-      expect(sentTree.tree).toContainEqual(submodule);
-      const { blob } = await git.readBlob({
-        ...args,
-        oid: sent!,
-        filepath: "README.md",
-      });
-      expect([...blob]).toEqual([...edit]);
-    } else {
-      await expect(
-        app.pushNotebook({ notebook: active }),
-      ).rejects.toMatchObject({
-        files: ["vendor"],
-      });
-      expect(push).not.toHaveBeenCalled();
-      expect(await git.resolveRef({ ...args, ref: "HEAD" })).toBe(tip);
-      expect([...((await pfs.readFile(note)) as Uint8Array)]).toEqual([
-        ...edit,
-      ]);
-    }
+    await app.pushNotebook({ notebook: active });
+    expect(push).toHaveBeenCalledOnce();
+    const sentTree = await git.readTree({ ...args, oid: sent! });
+    expect(sentTree.tree.map(({ path }) => path)).toEqual([
+      "README.md",
+      "vendor",
+    ]);
+    expect(sentTree.tree).toContainEqual(moved);
+    const { blob } = await git.readBlob({
+      ...args,
+      oid: sent!,
+      filepath: "README.md",
+    });
+    expect([...blob]).toEqual([...edit]);
+
+    await pfs.writeFile(note, "discarded edit");
+    await stageLocalFile(notebook.dir, "README.md");
+    const preview = await app.previewReset(active);
+    expect(preview.files).toEqual(["README.md"]);
+    await app.resetNotebook(active, preview);
+    expect([...((await pfs.readFile(note)) as Uint8Array)]).toEqual([...edit]);
+    expect(await pfs.readFile(local, { encoding: "utf8" })).toBe("local only");
+    expect(await indexed()).toEqual({
+      files: ["README.md", "vendor"],
+      links: { vendor: tip },
+    });
   },
 );
 

@@ -17,6 +17,7 @@ import Crossnote, {
   type NotebookSettings,
   PullNotebookArgs,
   PushNotebookArgs,
+  type ResetPreview,
 } from "../lib/crossnote";
 import {
   type ChangedNoteFilePathEventData,
@@ -856,25 +857,28 @@ function useCrossnoteContainer(initialState: InitialState) {
     [crossnote, saveOpenNotes, readNotebookAgain],
   );
 
-  const hardResetNotebook = useCallback(
+  // Pending edits are written first, so the preview lists them among the
+  // changes the reset discards.
+  const previewReset = useCallback(
     async (notebook: Notebook) => {
-      if (!crossnote) {
-        return;
-      }
-      // Written first, or a write still to come would put back after the
-      // reset what was typed before it. An editor typed into while the reset
-      // runs then writes what it holds, which keeps the typing and undoes
-      // the reset for that note; that is written, or fails, before the
-      // notebook is read again, so the editors take what is on disk then.
-      // A write that fails does not stop the reading again: the reset is
-      // done.
+      await saveOpenNotes({ notebookPath: notebook.dir });
+      return crossnote.previewReset(notebook);
+    },
+    [crossnote, saveOpenNotes],
+  );
+
+  const hardResetNotebook = useCallback(
+    async (notebook: Notebook, preview: ResetPreview) => {
+      // A write still queued would put back after the reset what was typed
+      // before it. The settings dialog stays open and blocks typing until
+      // the reset and the reading again are done.
       try {
         await saveOpenNotes({ notebookPath: notebook.dir });
       } catch (error) {
         if (error instanceof NotesNotSavedError) return;
         throw error;
       }
-      await crossnote.hardResetNotebook(notebook, notebook.localSha);
+      await crossnote.resetNotebook(notebook, preview);
       return finishGit(true, () => refreshAfterGit(notebook));
     },
     [crossnote, saveOpenNotes, refreshAfterGit],
@@ -1217,12 +1221,7 @@ favorited: true
       ) {
         // TODO:  Run tasks in parallel instead of running one by one
         try {
-          const changed = await crossnote.fetchNotebook({ notebook });
-          if (changed) {
-            globalEmitter.emit(EventType.PerformedGitOperation, {
-              notebookPath: notebook.dir,
-            });
-          }
+          await crossnote.fetchNotebook({ notebook });
         } catch {
           // fetchNotebook records sign-in failures for the sidebar.
         }
@@ -1253,6 +1252,7 @@ favorited: true
     isPullingNotebook,
     updateNotebook,
     deleteNotebook,
+    previewReset,
     hardResetNotebook,
     refreshNotebook,
     pushNotebook,

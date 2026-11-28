@@ -253,21 +253,28 @@ export class Notebook {
     return await this.getNote(newFilePath, true);
   }
 
+  // Restores the committed version of one note, in its file and its index
+  // entry, leaving every other staged change alone.
   public async checkoutNote(note: Note): Promise<{ error: unknown } | void> {
+    const args = { fs, dir: this.dir };
+    try {
+      const oid = await git.resolveRef({ ...args, ref: "HEAD" });
+      await git.readBlob({ ...args, oid, filepath: note.filePath });
+    } catch (error) {
+      if (error instanceof git.Errors.NotFoundError)
+        throw new Error("error/no-committed-note", { cause: error });
+      throw error;
+    }
+    // Checkout writes the entry as committed, a symbolic link as a link, and
+    // updates only its index entry.
     await git.checkout({
-      fs: fs,
-      dir: this.dir,
+      ...args,
+      ref: "HEAD",
       filepaths: [note.filePath],
       force: true,
+      noUpdateHead: true,
     });
     try {
-      if (await pfs.exists(path.resolve(this.dir, note.filePath))) {
-        await git.add({
-          fs: fs,
-          dir: this.dir,
-          filepath: note.filePath,
-        });
-      }
       await pfs.storeTree(this.dir);
     } catch (error) {
       return { error };
