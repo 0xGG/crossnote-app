@@ -6,7 +6,7 @@ import PouchDB from "pouchdb";
 import PouchdbFind from "pouchdb-find";
 import { notebookNameFromGitURL, randomID } from "../utilities/utils";
 import { fs, missingFileOrThrow, pfs } from "./fs";
-import { stageLocalFile } from "./gitFiles";
+import { gitlinks, stageGitlinks, stageLocalFile } from "./gitFiles";
 import {
   gitConnection,
   needsGitSettings,
@@ -811,6 +811,8 @@ export default class Crossnote {
     });
   }
 
+  // Moves the branch to a downloaded commit and checks it out in place of
+  // the current index.
   public async hardResetNotebook(
     notebook: Notebook,
     sha: string,
@@ -1257,16 +1259,25 @@ export default class Crossnote {
       }
       await pfs.rmdir(dir);
     };
+    const remoteLinks = await gitlinks(
+      notebook.dir,
+      git.TREE({ ref: recovery.remoteSha }),
+    );
     for (const file of remoteFiles) {
+      if (remoteLinks.has(file)) continue;
       const target = this.checkedPath(notebook, file);
       if ((await pfs.exists(target)) && (await pfs.stats(target)).isDirectory())
         await removeEmptyDirectory(target);
     }
+    // A reset removes the old index: checkout skips an incoming file that
+    // replaces a directory still listed in it.
     await this.hardResetNotebook(notebook, recovery.remoteSha, true);
-    // A reset removes the old index. Include every remote file before applying
-    // local additions/deletions, so the next commit cannot drop untouched files.
-    for (const file of remoteFiles)
-      await git.add({ fs, dir: notebook.dir, filepath: file });
+    // Include every remote file before applying local additions and
+    // deletions, so the next commit cannot drop untouched files. One add
+    // writes the index once; submodule pointers go in by their commit.
+    const files = [...remoteFiles].filter((file) => !remoteLinks.has(file));
+    if (files.length) await git.add({ fs, dir: notebook.dir, filepath: files });
+    await stageGitlinks(notebook.dir, remoteLinks);
     await this.restoreFilesFromCache(recovery.files, notebook);
     await pfs.storeTree(notebook.dir);
     notebook.localSha = recovery.remoteSha;
@@ -1399,7 +1410,13 @@ export default class Crossnote {
           );
       }
     };
+    const remoteLinks = await gitlinks(
+      notebook.dir,
+      git.TREE({ ref: remoteSha }),
+    );
     for (const file of remoteFiles) {
+      // Checkout updates only the pointer of a submodule, not its directory.
+      if (remoteLinks.has(file)) continue;
       const target = this.checkedPath(notebook, file);
       if (await pfs.exists(target)) {
         if ((await pfs.stats(target)).isDirectory())
@@ -1773,6 +1790,14 @@ export default class Crossnote {
             !(await pfs.exists(path.join(notebook.dir, ".git/index")))
           ) {
             await git.add({ ...args, filepath: "." });
+            // Adding the folder takes a submodule's files for the parent's.
+            await stageGitlinks(
+              notebook.dir,
+              await gitlinks(
+                notebook.dir,
+                git.TREE({ ref: notebook.localSha }),
+              ),
+            );
             await pfs.storeTree(notebook.dir);
           }
         } catch (error) {
