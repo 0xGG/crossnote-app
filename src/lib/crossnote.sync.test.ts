@@ -162,6 +162,59 @@ it("shares status reads within a notebook batch and observes later index changes
   expect(await read(".git/index")).toEqual(index);
 });
 
+it("keeps Git pack reads and index writes flat when downloading", async () => {
+  const notes = Object.fromEntries(
+    Array.from({ length: 40 }, (_, index) => [
+      `notes/${index}.md`,
+      bytes(`Note ${index}\n`),
+    ]),
+  );
+  const { app, notebook, base, theirs } = await repository(
+    { "notes/0.md": bytes("Remote edit\n") },
+    notes,
+  );
+  const args = { fs, dir: notebook.dir };
+  // A clone keeps its objects in a pack rather than one file each.
+  const oids = new Set([base]);
+  await git.walk({
+    ...args,
+    trees: [git.TREE({ ref: base })],
+    map: async (_, [entry]) => {
+      oids.add(await entry!.oid());
+      return true;
+    },
+  });
+  const { filename } = await git.packObjects({
+    ...args,
+    oids: [...oids],
+    write: true,
+  });
+  await git.indexPack({ ...args, filepath: `.git/objects/pack/${filename}` });
+  for (const oid of oids)
+    await pfs.unlink(
+      `${notebook.dir}/.git/objects/${oid.slice(0, 2)}/${oid.slice(2)}`,
+    );
+  await pfs.writeFile(`${notebook.dir}/notes/1.md`, "Local edit\n");
+  await notebook.storeNote("notes/1.md");
+
+  const reads = vi.spyOn(fs.promises, "readFile");
+  const writes = vi.spyOn(fs.promises, "writeFile");
+  const pulled = await app.pullNotebook({ notebook });
+  expect(pulled.numConflicts).toBe(0);
+  expect(notebook.localSha).toBe(theirs);
+  const packReads = reads.mock.calls.filter(([file]) =>
+    String(file).endsWith(".pack"),
+  ).length;
+  const indexWrites = writes.mock.calls.filter(([file]) =>
+    String(file).endsWith("/.git/index"),
+  ).length;
+  // Neither count grows with the number of files: 40 here, against 51 pack
+  // reads and 45 index writes when each file was read and staged on its own.
+  expect(packReads).toBeLessThan(20);
+  // Checkout, one add of the remote files, then the local edit staged again.
+  expect(indexWrites).toBe(3);
+});
+
 // Saved edits as the app leaves them: an unpushed commit, staged edits,
 // a staged deletion and addition, and an untracked file.
 async function resetFixture() {

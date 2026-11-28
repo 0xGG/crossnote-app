@@ -187,7 +187,7 @@ async function prepareUploadIndex(
   dir: string,
   changes: Cache,
 ): Promise<boolean> {
-  const args = { fs, dir };
+  const args = { fs, dir, cache: {} };
   const isIgnored = ignoreCheck(dir);
   const unchecked = new Set<string>();
   for (const [file, , work, index] of await git.statusMatrix(args)) {
@@ -559,7 +559,8 @@ export default class Crossnote {
     includeStaged = false,
   ): Promise<Cache> {
     const cache: Cache = Object.create(null);
-    const args = { fs, dir: notebook.dir };
+    // One comparison shares Git's pack and index reads across all files.
+    const args = { fs, dir: notebook.dir, cache: {} };
     const rows = await git.statusMatrix(args);
     if (includeStaged) {
       // A staged blob can be hidden by a restored directory. A submodule is
@@ -597,8 +598,7 @@ export default class Crossnote {
       // Compare working bytes before replacing files the matrix calls clean.
       if (head === work && indexMatches && notebook.localSha) {
         const base = await git.readBlob({
-          fs,
-          dir: notebook.dir,
+          ...args,
           oid: notebook.localSha,
           filepath: file,
         });
