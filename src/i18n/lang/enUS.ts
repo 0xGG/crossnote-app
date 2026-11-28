@@ -308,10 +308,17 @@ export const enUS = {
       "The remote already has your local commit. Downloaded newer changes.",
     "git/local-update-failed":
       "{{outcome}}. Could not finish updating the local notebook.",
-    "git/checkout-complete": "Checkout command completed",
+    "git/checkout-complete": "Note restored to its committed version",
     "git/checkout-failed": "Checkout failed",
-    "git/reset-complete": "Reset command completed",
+    "git/reset-complete": "Notebook restored to the local commit",
     "git/reset-failed": "Notebook reset failed",
+    "git/reset-confirm":
+      "Reset {{branch}} to its local commit {{sha}}? Changes to these tracked files will be discarded and staged new files removed:",
+    "git/reset-no-changes": "No tracked files have changed.",
+    "git/confirm-reset": "Confirm reset",
+    "error/reset-target-changed":
+      "The notebook changed after the preview. Review the reset again.",
+    "error/no-committed-note": "This note has no committed version yet.",
     "git/details": "Details",
     "git/copy-details": "Copy details",
     "git/details-copied": "Details copied",

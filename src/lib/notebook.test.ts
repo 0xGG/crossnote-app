@@ -412,6 +412,85 @@ describe("Notebook", () => {
     expect(await isStored("/notebooks/test/made/deeper/new.md")).toBe(true);
   });
 
+  it("restores one note to its committed version and leaves other saved edits staged", async () => {
+    const dir = "/notebooks/restore-one";
+    const restoring = new Notebook();
+    restoring.dir = dir;
+    restoring.initSearch();
+    const args = { fs, dir };
+    const dates = { createdAt: new Date(0), modifiedAt: new Date(0) };
+    await pfs.mkdirp(dir);
+    await git.init(args);
+    await pfs.writeFile(`${dir}/a.md`, "Committed A\n");
+    await pfs.writeFile(`${dir}/b.md`, "Committed B\n");
+    await git.add({ ...args, filepath: "." });
+    await git.commit({
+      ...args,
+      message: "Notes",
+      author: { name: "Test", email: "test@example.com" },
+    });
+    // Saving a note stages it, so the index holds the edits too.
+    const a = await restoring.writeNote("a.md", "Edited A", dates);
+    await restoring.writeNote("b.md", "Edited B", dates);
+    const draft = await restoring.writeNote("draft.md", "New draft", dates);
+
+    await expect(restoring.checkoutNote(a)).resolves.toBeUndefined();
+    expect(await pfs.readFile(`${dir}/a.md`, { encoding: "utf8" })).toBe(
+      "Committed A\n",
+    );
+    expect(await git.status({ ...args, filepath: "a.md" })).toBe("unmodified");
+    expect(await git.status({ ...args, filepath: "b.md" })).toBe("modified");
+
+    await expect(restoring.checkoutNote(draft)).rejects.toThrow(
+      "error/no-committed-note",
+    );
+    expect(
+      (await pfs.readFile(`${dir}/draft.md`, { encoding: "utf8" })) as string,
+    ).toContain("New draft");
+    expect(await git.status({ ...args, filepath: "draft.md" })).toBe("added");
+  });
+
+  it("restores a committed symbolic link without writing through it", async () => {
+    const dir = "/notebooks/restore-link";
+    const restoring = new Notebook();
+    restoring.dir = dir;
+    restoring.initSearch();
+    const args = { fs, dir };
+    await pfs.mkdirp(dir);
+    await git.init(args);
+    await pfs.writeFile(`${dir}/target.md`, "Committed target\n");
+    await fs.promises.symlink("target.md", `${dir}/alias.md`);
+    await git.add({ ...args, filepath: "." });
+    await git.commit({
+      ...args,
+      message: "Notes",
+      author: { name: "Test", email: "test@example.com" },
+    });
+    // An edit made through the link is saved in the linked note.
+    await restoring.writeNote("target.md", "Saved target edit", {
+      createdAt: new Date(0),
+      modifiedAt: new Date(0),
+    });
+    const saved = await pfs.readFile(`${dir}/target.md`, { encoding: "utf8" });
+
+    await restoring.checkoutNote(await restoring.getNote("alias.md", true));
+    expect(await pfs.readFile(`${dir}/target.md`, { encoding: "utf8" })).toBe(
+      saved,
+    );
+    expect((await fs.promises.lstat(`${dir}/alias.md`)).isSymbolicLink()).toBe(
+      true,
+    );
+    expect(await pfs.readFile(`${dir}/alias.md`, { encoding: "utf8" })).toBe(
+      saved,
+    );
+    expect(await git.status({ ...args, filepath: "alias.md" })).toBe(
+      "unmodified",
+    );
+    expect(await git.status({ ...args, filepath: "target.md" })).toBe(
+      "modified",
+    );
+  });
+
   // The browser file system writes a file's content at once but its
   // directory tree only half a second after the last change, and a page
   // loaded next finds only what that tree says. A change to a note has to be
@@ -480,8 +559,8 @@ describe("Notebook", () => {
       expect(await isStored("/notebooks/test/stored-restored.md")).toBe(true);
 
       await pfs.writeFile("/notebooks/test/stored-restored.md", "Unstaged");
-      const error = new Error("Could not stage the restored file");
-      const add = vi.spyOn(git, "add").mockRejectedValueOnce(error);
+      const error = new Error("Could not store the directory tree");
+      const add = vi.spyOn(pfs, "storeTree").mockRejectedValueOnce(error);
       try {
         await expect(notebook.checkoutNote(note)).resolves.toEqual({ error });
         expect(

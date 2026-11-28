@@ -99,6 +99,17 @@ export class GitUploadError extends Error {
   }
 }
 
+export interface ResetPreview {
+  sha: string;
+  files: string[];
+}
+
+export class ResetPreviewChangedError extends Error {
+  constructor(public readonly preview: ResetPreview) {
+    super("error/reset-target-changed");
+  }
+}
+
 interface PullNotebookResult {
   status?: "up-to-date" | "pending-upload";
   downloadedFrom?: string;
@@ -755,6 +766,49 @@ export default class Crossnote {
     } catch (error) {
       return "";
     }
+  }
+
+  // The paths `git reset --hard HEAD` would change: tracked files that differ
+  // from the branch tip and staged additions. Untracked files stay.
+  private async resetChanges(notebook: Notebook): Promise<ResetPreview> {
+    const sha = await refSha(notebook.dir, branchRef(notebook.gitBranch));
+    // A preview only reads: it does not write refreshed stats to the index.
+    const rows = await git.statusMatrix({
+      fs,
+      dir: notebook.dir,
+      refresh: false,
+    });
+    const files = rows
+      .filter(
+        ([, head, work, stage]) =>
+          (head || stage) && !(head === 1 && work === 1 && stage === 1),
+      )
+      .map(([file]) => file);
+    return { sha, files };
+  }
+
+  public previewReset(notebook: Notebook): Promise<ResetPreview> {
+    return notebookOperation(notebook.dir, () => this.resetChanges(notebook));
+  }
+
+  // Restores the working files and index to the local branch tip. The branch
+  // keeps its commit, so an unpushed commit can still be uploaded.
+  public resetNotebook(notebook: Notebook, preview: ResetPreview) {
+    return notebookOperation(notebook.dir, async () => {
+      const current = await this.resetChanges(notebook);
+      if (
+        current.sha !== preview.sha ||
+        current.files.join("\n") !== preview.files.join("\n")
+      )
+        throw new ResetPreviewChangedError(current);
+      await git.checkout({
+        fs,
+        dir: notebook.dir,
+        ref: branchRef(notebook.gitBranch),
+        force: true,
+      });
+      await pfs.storeTree(notebook.dir);
+    });
   }
 
   public async hardResetNotebook(

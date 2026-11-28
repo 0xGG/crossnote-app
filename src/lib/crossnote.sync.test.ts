@@ -2,7 +2,10 @@ import * as git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
 import { afterEach, expect, it, vi } from "vitest";
 import { isStored, readStored } from "../test/storedTree";
-import Crossnote, { convertNotebookToNotebookDBEntry } from "./crossnote";
+import Crossnote, {
+  convertNotebookToNotebookDBEntry,
+  ResetPreviewChangedError,
+} from "./crossnote";
 import { EventType, globalEmitter } from "./event";
 import { RecoveryDirectoryCollisionError } from "./recoveryDirectory";
 import { fs, pfs } from "./fs";
@@ -156,6 +159,89 @@ it("shares status reads within a notebook batch and observes later index changes
   await pfs.writeFile(file, "# Kept\n");
   expect(await readStatus()).toBe("unmodified");
   expect(await read(".git/index")).toEqual(index);
+});
+
+// Saved edits as the app leaves them: an unpushed commit, staged edits,
+// a staged deletion and addition, and an untracked file.
+async function resetFixture() {
+  const fixture = await repository();
+  const { notebook } = fixture;
+  const args = { fs, dir: notebook.dir };
+  const write = (file: string, text: string) =>
+    pfs.writeFile(`${notebook.dir}/${file}`, text);
+  await write("README.md", "# Pending\n");
+  await git.add({ ...args, filepath: "README.md" });
+  const pending = await git.commit({ ...args, message: "Pending", author });
+  await write("README.md", "# Edited\n");
+  await git.add({ ...args, filepath: "README.md" });
+  await pfs.unlink(`${notebook.dir}/removed.txt`);
+  await git.remove({ ...args, filepath: "removed.txt" });
+  await write("new.md", "# New\n");
+  await git.add({ ...args, filepath: "new.md" });
+  await write("private.md", "# Untracked\n");
+  return { ...fixture, args, pending };
+}
+
+it("resets tracked files and the index to the local branch tip", async () => {
+  const { app, notebook, args, pending, read } = await resetFixture();
+  const preview = await app.previewReset(notebook);
+  expect(preview).toEqual({
+    sha: pending,
+    files: ["README.md", "new.md", "removed.txt"],
+  });
+
+  await app.resetNotebook(notebook, preview);
+  expect(await read("README.md")).toEqual([...bytes("# Pending\n")]);
+  expect(await read("removed.txt")).toEqual([...bytes("delete me\n")]);
+  expect(await pfs.exists(`${notebook.dir}/new.md`)).toBe(false);
+  expect(await read("private.md")).toEqual([...bytes("# Untracked\n")]);
+  expect(await git.resolveRef({ ...args, ref: "HEAD" })).toBe(pending);
+  expect(
+    (await git.statusMatrix(args)).filter(
+      ([, head, work, stage]) => head !== 1 || work !== 1 || stage !== 1,
+    ),
+  ).toEqual([["private.md", 0, 2, 0]]);
+  expect(await isStored(`${notebook.dir}/.git/index`)).toBe(true);
+});
+
+it("keeps the index when a reset cannot write a file, so it can be retried", async () => {
+  const { app, notebook, args, read } = await resetFixture();
+  const preview = await app.previewReset(notebook);
+  const write = fs.promises.writeFile.bind(fs.promises);
+  vi.spyOn(fs.promises, "writeFile").mockImplementation((file, ...rest) =>
+    String(file).endsWith("/README.md")
+      ? Promise.reject(new Error("Disk full"))
+      : write(file, ...rest),
+  );
+  await expect(app.resetNotebook(notebook, preview)).rejects.toThrow();
+  vi.restoreAllMocks();
+  expect(await git.listFiles(args)).toContain("README.md");
+
+  await app.resetNotebook(notebook, await app.previewReset(notebook));
+  expect(await read("README.md")).toEqual([...bytes("# Pending\n")]);
+  expect(await read("removed.txt")).toEqual([...bytes("delete me\n")]);
+  expect(await git.listFiles(args)).toEqual([
+    "README.md",
+    "assets/a.bin",
+    "removed.txt",
+  ]);
+});
+
+it("asks again when the notebook changed after the reset preview", async () => {
+  const { app, notebook, args, read } = await resetFixture();
+  const preview = await app.previewReset(notebook);
+  await pfs.writeFile(`${notebook.dir}/assets/a.bin`, changed);
+  await git.add({ ...args, filepath: "assets/a.bin" });
+
+  const error = await app.resetNotebook(notebook, preview).catch((e) => e);
+  expect(error).toBeInstanceOf(ResetPreviewChangedError);
+  expect(error.preview.files).toEqual([
+    "README.md",
+    "assets/a.bin",
+    "new.md",
+    "removed.txt",
+  ]);
+  expect(await read("README.md")).toEqual([...bytes("# Edited\n")]);
 });
 
 it("records an empty remote check and lets a manual pull retry immediately", async () => {

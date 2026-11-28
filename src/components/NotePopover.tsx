@@ -41,7 +41,7 @@ import {
 } from "../lib/event";
 import { NotesNotSavedError } from "../lib/noteSaver";
 import { failureMessage, notify } from "../lib/notifications";
-import { notifyGit } from "../lib/gitResults";
+import { gitErrorMessage, notifyGit } from "../lib/gitResults";
 import { mountPreview } from "../render";
 import { printPreview } from "../render/print";
 import { setPreviewTheme } from "../render/theme";
@@ -339,10 +339,11 @@ export default function NotePopover(props: Props) {
                     }
                   })
                   .catch((error) => {
-                    notifyGit("error", t("git/checkout-failed"), {
-                      error,
-                      credentials: notebook,
-                    });
+                    notifyGit(
+                      "error",
+                      gitErrorMessage(error, t("git/checkout-failed")),
+                      { error, credentials: notebook },
+                    );
                   });
                 props.onClose();
               }}
